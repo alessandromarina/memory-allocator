@@ -1,4 +1,4 @@
-# memory-allocator - fixed-size pool and frame arena for C++
+# memory-allocator: fixed-size pool and frame arena for C++
 
 [![ci](https://img.shields.io/github/actions/workflow/status/alessandromarina/memory-allocator/ci.yml?branch=main&style=flat-square&label=ci)](https://github.com/alessandromarina/memory-allocator/actions/workflows/ci.yml)
 [![license](https://img.shields.io/github/license/alessandromarina/memory-allocator?style=flat-square)](LICENSE)
@@ -46,65 +46,71 @@ Legend:
 
 ## Overview
 
-Games allocate in two shapes. Many objects of the same type, created and destroyed continuously
-(particles, projectiles, event nodes), and a lot of scratch data that lives exactly one frame and
-then dies all at once. The general purpose allocator behind `new` has to serve every shape, so it
-pays for size classes, coalescing and thread safety on every call.
+Games allocate in two ways: many objects of the same type, created and destroyed continuously
+(particles, projectiles, event nodes), and a lot of scratch data that lives for one frame. The
+general purpose allocator behind `new` has to serve every case, so it pays for size classes,
+coalescing and thread safety on every call.
 
 `pool_resource` serves one block shape. Free blocks are threaded through a singly linked list stored
 in the blocks themselves, so allocate is a pointer read and deallocate is a pointer write. Memory is
 carved from chunks taken from an upstream resource, and every chunk is returned to it in the
 destructor or in `release()`. A new chunk is carved lazily, one block per allocation, so growing the
-pool costs one upstream call and never walks or touches the whole chunk: on a 65536 block chunk the
+pool costs one upstream call and does not touch the whole chunk: on a 65536 block chunk the
 allocation that triggers growth dropped from about 630 microseconds to about 3.
 
 `arena_resource` owns one buffer and a cursor. Allocation aligns the cursor and moves it forward,
 deallocation does nothing, and `reset()` sets the cursor back to zero. There is no per-object
-bookkeeping at all, which is also why it demands the most discipline: `reset()` invalidates every
-pointer handed out and calls no destructor.
+bookkeeping, so `reset()` invalidates every pointer handed out and calls no destructor.
 
 `lock_free_pool_resource` is the pool for blocks that several threads allocate and free at the same
-time. It owns one buffer of a fixed number of blocks, split into up to 16 shards, each a Treiber stack
-on its own cache line. A thread allocates from and frees into the shard its thread slot picks, and
-only when that shard is empty does it steal from the others, so threads that mostly reuse their own
+time. It owns one buffer of a fixed number of blocks, split into up to 16 shards, each a Treiber
+stack on its own cache line. A thread allocates from and frees into the shard its thread slot picks,
+and steals from the others only when that shard is empty, so threads that mostly reuse their own
 blocks never touch the same cache line. When every CPU has a shard of its own, a thread that loses a
-compare and swap moves to the shard of the CPU it is running on, so two busy threads that happen to
-share a shard drift apart instead of fighting over it for the rest of their lives. Each head packs a block index and an ABA tag into one 64 bit
-atomic, so no double width compare and swap is needed; the index takes only the bits the capacity
-needs and the tag gets all the others: 51 bits for 4096 blocks, never fewer than 32. The links live in
-a separate array of atomics rather than inside the blocks: a thread that loses a race never reads
-memory that another thread is already writing to, which keeps the type free of data races and clean
-under ThreadSanitizer.
+compare and swap moves to the shard of the CPU it is running on, so two busy threads that share a
+shard separate.
+
+Each head packs a block index and an ABA tag into one 64 bit atomic, so no double width compare and
+swap is needed. The index takes only the bits the capacity needs and the tag gets all the others: 51
+bits for 4096 blocks, never fewer than 32. The links live in a separate array of atomics, outside
+the blocks: a thread that loses a race never reads memory that another thread is already writing to,
+which keeps the type free of data races and clean under ThreadSanitizer.
 
 All of them derive from `std::pmr::memory_resource`, so they work with `std::pmr` containers and with
 any code that takes a `memory_resource*`, without templates leaking into the call sites.
 
 ## Design decisions
 
-**The lock is a decorator, not a flag.** Neither allocator takes a lock, because most of the time
-there is nothing to lock: one resource per thread is the arrangement that makes them fast. When a
-resource really has to be shared, `synchronized_resource` wraps any other resource and serialises
-`allocate` and `deallocate` behind a mutex. Keeping the lock outside means the single threaded path
-stays exactly as it was, and the price of sharing is visible in the type at the call site.
+### Locking
 
-**Lock-free, and sharded rather than cached.** `lock_free_pool_resource` never blocks: a thread
-that is preempted in the middle of an allocation cannot stall the others, which is what an audio
-callback, a job system worker or a signal handler needs. A single shared free list would make every
-call a compare and swap on one cache line, and in a first version that made the pool slower than
-`new` under contention. Per thread caches would fix that, but they need state tied to both a thread
-and a resource, and blocks parked in one thread's cache are invisible to the others. Shards keep the
-benefit without either problem: the only per thread state is a slot number, every free block sits
-in some shard where any thread can steal it, and exhaustion is reported only after a second pass finds
-every shard head unchanged, so `std::bad_alloc` still means that, at one instant, no block was free.
+Neither `pool_resource` nor `arena_resource` takes a lock, because most of the time there is nothing
+to lock: they are fastest with one resource per thread. When a resource has to be shared,
+`synchronized_resource` wraps any other resource and serialises `allocate` and `deallocate` behind a
+mutex. With the lock outside, the single threaded path pays nothing for it, and the type at the call
+site shows that the resource is shared.
 
-**A thread moves when it collides, not on every call.** Slots are handed out round robin, so two
-busy threads can land on the same shard: with 16 shards, the third and the nineteenth thread ever
-created do. Picking the shard from the current CPU on every call fixes that, and was measured: it
-loses 20 to 60 percent when threads do not collide, because every migration of a thread moves its
-blocks to another shard. The pool keeps the thread slot, and only a thread that has just lost a
-compare and swap re-reads its CPU (`GetCurrentProcessorNumber` on Windows, `sched_getcpu` on Linux)
-and moves there. A thread that never collides never pays for it; the compare and swap retry loop
-lives out of line, so the uncontended path is one load and one compare and swap, inlined.
+### Shards in the lock-free pool
+
+`lock_free_pool_resource` never blocks: a thread that is preempted in the middle of an allocation
+cannot stall the others, which is what an audio callback, a job system worker or a signal handler
+needs. A single shared free list would make every call a compare and swap on one cache line, and in
+a first version that made the pool slower than `new` under contention. Per thread caches would fix
+that, but they need state tied to both a thread and a resource, and blocks parked in one thread's
+cache are invisible to the others. With shards the only per thread state is a slot number, and every
+free block sits in some shard where any thread can steal it. Exhaustion is reported only after a
+second pass finds every shard head unchanged, so `std::bad_alloc` still means that, at one instant,
+no block was free.
+
+### Threads that collide on a shard
+
+Slots are handed out round robin, so two busy threads can land on the same shard: with 16 shards,
+the third and the nineteenth thread ever created do. Picking the shard from the current CPU on every
+call fixes that, but in the measurements it loses 20 to 60 percent when threads do not collide,
+because every migration of a thread moves its blocks to another shard. The pool keeps the thread
+slot, and only a thread that has just lost a compare and swap re-reads its CPU
+(`GetCurrentProcessorNumber` on Windows, `sched_getcpu` on Linux) and moves there. The compare and
+swap retry loop lives out of line, so the uncontended path is one load and one compare and swap,
+inlined.
 
 That only helps when CPUs map to distinct shards. 0.5.0 moved threads in every pool, and in a pool
 with fewer shards than CPUs it folded twelve CPUs onto two or four shards, often three threads on one
@@ -114,46 +120,48 @@ to 28 on Windows. A pool now moves threads only if `shard_count()` is at least
 0.4.0 otherwise. `moves_threads_on_contention` reports whether the platform can tell the current
 CPU, and `spreads_threads_by_cpu()` whether this pool uses it.
 
-**Exceptions are optional.** Every resource reports a failed `allocate` with `std::bad_alloc`, as
-`std::pmr` requires, and every concrete one also has `try_allocate`, which returns `nullptr` instead
-and is `noexcept`. Engines and audio code are often built with `-fno-exceptions`, and a failure on the
-hot path of an audio callback is better as a branch than as an unwind. With exceptions disabled the
-library compiles unchanged: `try_allocate` is the way to handle failure, and an `allocate` that
-cannot succeed, or a constructor given impossible arguments, calls the violation handler instead of
-throwing. CI builds a test with `-fno-exceptions -fno-rtti` on every compiler, and with `/EHs-c- /GR-`
-on MSVC.
+### Builds without exceptions
 
-**No resource is copyable or movable**, exactly like `std::pmr::monotonic_buffer_resource`. A
-`memory_resource` hands its address to every container built on it, so an object that can be moved out
-from under those containers is a dangling pointer waiting to happen. Address stability is the feature.
-To keep several of them, use `std::deque<pool_resource>` with `emplace_back`, which never moves its
-elements, or `std::vector<std::unique_ptr<pool_resource>>`.
+Every resource reports a failed `allocate` with `std::bad_alloc`, as `std::pmr` requires, and every
+concrete one also has `try_allocate`, which returns `nullptr` instead and is `noexcept`. Engines and
+audio code are often built with `-fno-exceptions`, and on the hot path of an audio callback a branch
+is cheaper than an unwind. With exceptions disabled the library compiles unchanged: `try_allocate`
+is the way to handle failure, and an `allocate` that cannot succeed, or a constructor given
+impossible arguments, calls the violation handler instead of throwing. CI builds a test with
+`-fno-exceptions -fno-rtti` on every compiler, and with `/EHs-c- /GR-` on MSVC.
 
-**Exhaustion is an error, not a growth event.** The arena has a fixed capacity and throws
-`std::bad_alloc` instead of falling back upstream. A frame budget that silently grows is a stutter
-later, in a build where nobody is looking. `high_water_mark()` is there to size the budget once, from
-a real run.
+### No copies or moves
 
-**Contract violations are reported, not ignored.** In debug builds the pool refuses a pointer it never
-handed out, a pointer that is not on a block boundary, a size or alignment it could not have served,
-and one free too many; with
+No resource is copyable or movable, like `std::pmr::monotonic_buffer_resource`. A `memory_resource`
+hands its address to every container built on it, so moving the object would leave those containers
+with a dangling pointer. To keep several of them, use `std::deque<pool_resource>` with
+`emplace_back`, which never moves its elements, or `std::vector<std::unique_ptr<pool_resource>>`.
+
+### Fixed arena capacity
+
+The arena has a fixed capacity and throws `std::bad_alloc` when it is full, because a frame budget
+that grows without notice causes a stutter later. `high_water_mark()` is there to size the budget
+once, from a real run.
+
+### Contract checks
+
+In debug builds the pool refuses a pointer it never handed out, a pointer that is not on a block
+boundary, a size or alignment it could not have served, and one free too many. With
 `MEMALLOC_DEBUG_SLOW_CHECKS=1` it also scans the free list and catches a double free while other
-blocks are live. The lock-free pool marks every block it hands out in its link array, so it catches a
-double free in constant time, without the slow checks. All of it compiles away under `NDEBUG`, and
-none of it changes the object layout, so a debug and a release translation unit still agree on what
-these classes look like.
+blocks are live. The lock-free pool marks every block it hands out in its link array, so it catches
+a double free in constant time, without the slow checks. All of it compiles away under `NDEBUG`, and
+none of it changes the object layout, which is the same in debug and release translation units.
 
-## Why not std::pmr::unsynchronized_pool_resource
+## Comparison with the standard resources
 
-Because the standard resources are general, and generality costs. `unsynchronized_pool_resource`
-keeps several size classes, picks one per request, and grows its chunks geometrically;
-`monotonic_buffer_resource` keeps a chain of buffers and can fall back upstream. Both are good
-defaults, neither can assume what these two can: exactly one block size, and exactly one buffer with
-a fixed budget.
+`unsynchronized_pool_resource` keeps several size classes, picks one per request, and grows its
+chunks geometrically. `monotonic_buffer_resource` keeps a chain of buffers and can fall back
+upstream. Both are good defaults, but neither can assume what `pool_resource` and `arena_resource`
+do: exactly one block size, and exactly one buffer with a fixed budget.
 
-The honest version in one line: against the standard resources the gain is a modest constant factor,
-against global `new` and `delete` it is a large one. On libstdc++, `unsynchronized_pool_resource` was
-in fact slower than `new` in the benchmark below.
+Against the standard resources the gain is a modest constant factor, against global `new` and
+`delete` it is a large one. On libstdc++, `unsynchronized_pool_resource` was slower than `new` in
+the benchmark below.
 
 ## Usage
 
@@ -189,12 +197,11 @@ memalloc::pool_resource nodes(64, alignof(std::max_align_t), 256, memalloc::pool
 std::pmr::list<int> ids(&nodes);
 ```
 
-That is also how to feed a node based container: the node size is decided by the standard library,
-not by you, so give the pool a block large enough to hold it.
+To feed a node based container, give the pool a block large enough for the node, whose size is
+decided by the standard library.
 
 `release()` returns every chunk to upstream and starts over. It throws `std::logic_error` if any
-block is still out, because releasing memory that somebody is still holding is not a recoverable
-situation:
+block is still out:
 
 ```cpp
 pool.release();
@@ -235,13 +242,13 @@ std::thread consumer([&events] {
 });
 ```
 
-The capacity is fixed at construction and exhaustion throws `std::bad_alloc`: growing a lock-free
-structure needs either a lock or a way to retire memory safely, and a shared budget that silently
-grows is the same stutter as a frame arena that does. `is_lock_free()` reports whether the 64 bit head
-is lock free on the target, which it is on every x86, x86-64 and ARM64 platform CI builds for. Where a
-64 bit atomic needs `libatomic`, the CMake target links it on its own.
+The capacity is fixed at construction and exhaustion throws `std::bad_alloc`, because growing a
+lock-free structure needs either a lock or a way to retire memory safely. `is_lock_free()` reports
+whether the 64 bit head is lock free on the target, which it is on every x86, x86-64 and ARM64
+platform CI builds for. Where a 64 bit atomic needs `libatomic`, the CMake target links it on its
+own.
 
-Where exceptions are disabled, or where a failure should be a branch, ask for `nullptr` instead:
+Where exceptions are disabled, or to handle a failure with a branch, ask for `nullptr`:
 
 ```cpp
 if (void* storage = events.try_allocate(sizeof(particle), alignof(particle))) {
@@ -364,28 +371,26 @@ The pool has exactly as many blocks as can ever be live, so it runs at full capa
 On the same machine with one thread, a pair costs 4.57 ns on `pool_resource`, 18.36 ns on
 `lock_free_pool_resource` and 31.95 ns on `pool_resource` behind `synchronized_resource`.
 
-### Reading the tables honestly
+### Notes on the results
 
 - The pool is 4.41 times faster than `new` and `delete` on allocation, and 1.18 times faster on
-  traversal afterwards. Both numbers matter, and the second one is the one people forget to measure.
+  traversal afterwards.
 - A plain `std::vector` with a free index list beats the pool on both counts, by 2.4x on allocation
-  and 1.76x on traversal. If your objects can be addressed by index, that is the thing to write, and
-  no allocator will beat it. The pool exists for the case where you need stable pointers, an
-  interface that speaks `memory_resource`, or objects that outlive the container that made them.
-- The lock is not free: 12.13 - 3.75 = 8.38 ns per pair, more than twice the allocation it protects.
-  Sharing one resource between threads is a decision to take on purpose.
+  and 1.76x on traversal. If your objects can be addressed by index, use that. The pool is for the
+  case where you need stable pointers, a `memory_resource` interface, or objects that outlive the
+  container that made them.
+- The lock costs 12.13 - 3.75 = 8.38 ns per pair, more than twice the allocation it protects.
 - With the memory actually written, the arena is 2.29 / 1.57 = 1.46 times faster than
   `monotonic_buffer_resource`, not the 3.7 times it looks like when the allocation is measured in
   isolation and the pages are never touched. The write dominates.
 - Shared between four threads, the sharded lock-free pool is 3.6 times faster than `new` on MSVC,
-  1.35 times on glibc, and nine to ten times faster than the locked pools. With a single shared head, its first version took 40 ns,
-  nearly twice as long as `new`: the shards, not the absence of a lock, are what pays.
+  1.35 times on glibc, and nine to ten times faster than the locked pools. Its first version, with a
+  single shared head, took 40 ns, nearly twice as long as `new`, so the gain comes from the shards.
 - When every block changes thread, it is still three times faster than `new` on MSVC, and level with
-  it on glibc. A similar workload on
-  eight threads took between 150 and 190 ns per operation with the single head, and 7 to 12 with the
-  shards.
-- A pool per thread remains the fastest arrangement, 1.30 ns, because it needs no atomic at all. Use
-  it when blocks stay on their thread, and the lock-free pool when they do not.
+  it on glibc. A similar workload on eight threads took between 150 and 190 ns per operation with
+  the single head, and 7 to 12 with the shards.
+- A pool per thread is the fastest arrangement, 1.30 ns, because it needs no atomic. Use it when
+  blocks stay on their thread, and the lock-free pool when they do not.
 - Uncontended, the lock-free pool pays one compare and swap per call, 18.36 against 4.57 ns, and still
   costs little more than half of the mutex wrapper.
 - Four threads whose slots land on the same shard of a 16 shard pool took 55 ns per pair with 0.4.0
@@ -401,8 +406,8 @@ On the same machine with one thread, a pair costs 4.57 ns on `pool_resource`, 18
 - `pool_resource` and `arena_resource` are not thread safe on their own. Wrap them in
   `synchronized_resource` when they must be shared, and read the accessors only while no other thread
   is allocating.
-- `synchronized_resource` uses one mutex for the whole resource, so it serialises every thread. It
-  buys correctness, not scalability: for a hot shared path, one resource per thread remains faster.
+- `synchronized_resource` uses one mutex for the whole resource, so it serialises every thread and
+  does not scale: for a hot shared path, one resource per thread is faster.
 - `lock_free_pool_resource` has a fixed capacity of at most `max_capacity` blocks, decided at
   construction, and no `release()`. Its `blocks_in_use()` walks every shard, so it costs one step per
   free block and is exact only while no other thread is allocating or freeing.
@@ -429,13 +434,13 @@ On the same machine with one thread, a pair costs 4.57 ns on `pool_resource`, 18
 - The ABA tag of `lock_free_pool_resource` is finite. A thread could be fooled only if it stalls
   between reading the head and its compare and swap while the others complete an exact multiple of
   2^tag operations and leave the same block on top. `aba_tag_bits()` reports the width: with 4096
-  blocks that is 2^51 operations, years of uninterrupted churn, and never fewer than 2^32.
+  blocks that is 2^51 operations, which takes years of continuous use, and never fewer than 2^32.
 - `arena_resource::reset()` invalidates every pointer and runs no destructor. Destroy the objects, or
   put only trivially destructible things in the arena.
 - The pool serves one block shape. `std::pmr::vector` reallocates to larger and larger sizes, so it
   throws on the pool: give vectors the arena instead.
-- The contract checks are off under `NDEBUG`, and the slow ones are off unless asked for. A release
-  build will not catch a double free for you.
+- The contract checks are off under `NDEBUG`, so a release build does not catch a double free. The
+  slow ones are off unless asked for.
 
 ## How to build and test
 
@@ -506,13 +511,17 @@ themselves off; force them with `-DMEMALLOC_BUILD_TESTS=ON`, `-DMEMALLOC_BUILD_B
 
 ## Repository layout
 
-```
-include/memalloc/     the library, header only
-tests/                CTest executables, no third-party dependencies
-bench/                benchmark against new / delete, std::pmr and a plain vector
-examples/consumer/    minimal project that consumes the installed package
-cmake/                package config template for find_package
-```
+| Path                 | Content                                                             |
+| -------------------- | ------------------------------------------------------------------- |
+| `include/memalloc/`  | The library, header only                                            |
+| `tests/`             | CTest executables, no third-party dependencies                      |
+| `bench/`             | Benchmark against `new` and `delete`, `std::pmr` and a plain vector |
+| `examples/consumer/` | Minimal project that consumes the installed package                 |
+| `cmake/`             | Package config template for `find_package`                          |
 
-Contributions are welcome, `CONTRIBUTING.md` has the rules CI enforces, `CHANGELOG.md` has what
-changed and why.
+Contributions are welcome: `CONTRIBUTING.md` has the rules CI enforces. Release history is in
+`CHANGELOG.md`.
+
+## License
+
+Apache-2.0, see `LICENSE`.
